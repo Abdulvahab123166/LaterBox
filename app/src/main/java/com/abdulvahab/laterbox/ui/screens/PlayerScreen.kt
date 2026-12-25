@@ -476,7 +476,7 @@ fun PlayerScreen(
             }
 
             // Double-tap seek indicator pill
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = seekBadgeText != null,
                 enter = fadeIn(),
                 exit = fadeOut(),
@@ -508,7 +508,7 @@ fun PlayerScreen(
             }
 
             // Vertical swipe Volume / Brightness HUD
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = hudLabel != null,
                 enter = fadeIn(),
                 exit = fadeOut(),
@@ -549,7 +549,7 @@ fun PlayerScreen(
 
             // Lock button overlay when locked
             if (isLocked) {
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = controlsVisible,
                     enter = fadeIn(),
                     exit = fadeOut(),
@@ -575,7 +575,7 @@ fun PlayerScreen(
             }
 
             // Custom Native Controls Overlay
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = controlsVisible && !isLocked && effectiveError == null,
                 enter = fadeIn(),
                 exit = fadeOut(),
