@@ -13,6 +13,7 @@ import com.abdulvahab.laterbox.data.model.DefaultQuality
 import com.abdulvahab.laterbox.data.model.DownloadTask
 import com.abdulvahab.laterbox.data.model.FormatOption
 import com.abdulvahab.laterbox.data.model.PlaylistSummary
+import com.abdulvahab.laterbox.data.model.ResolvedPlayback
 import com.abdulvahab.laterbox.data.model.ThemeMode
 import com.abdulvahab.laterbox.data.model.VideoItem
 import kotlinx.coroutines.Dispatchers
@@ -65,8 +66,14 @@ data class LaterBoxUiState(
     val sheetVideo: VideoItem? = null,
     val sheetFormats: List<FormatOption> = emptyList(),
     val isLoadingFormats: Boolean = false,
+    // Multi-select state for Watch Later / playlists / saved list
+    val isSelectionMode: Boolean = false,
+    val selectedVideoIds: Set<String> = emptySet(),
+    val isBatchDownloadSheetOpen: Boolean = false,
+    // Native ExoPlayer state with multi-quality MergingMediaSource streams + headers
     val playerTarget: ActivePlayerTarget? = null,
-    val playerStreamUrl: String? = null,
+    val resolvedPlayback: ResolvedPlayback? = null,
+    val selectedStreamIndex: Int = 0,
     val isResolvingStream: Boolean = false,
     val playerError: String? = null,
     val isPasteDialogOpen: Boolean = false,
@@ -103,7 +110,6 @@ class LaterBoxViewModel(application: Application) : AndroidViewModel(application
             )
         }
 
-        // Refresh version string silently in background.
         viewModelScope.launch {
             val ver = YtDlpEngine.getVersion(app)
             if (ver != savedSettings.ytdlpVersion) {
@@ -113,11 +119,25 @@ class LaterBoxViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun navigate(route: MainRoute) {
-        _uiState.update { it.copy(route = route, statusBanner = null) }
+        _uiState.update {
+            it.copy(
+                route = route,
+                statusBanner = null,
+                isSelectionMode = if (route != MainRoute.HOME) false else it.isSelectionMode,
+                selectedVideoIds = if (route != MainRoute.HOME) emptySet() else it.selectedVideoIds
+            )
+        }
     }
 
     fun selectHomeTab(tab: HomeTab) {
-        _uiState.update { it.copy(homeTab = tab, listError = null) }
+        _uiState.update {
+            it.copy(
+                homeTab = tab,
+                listError = null,
+                isSelectionMode = false,
+                selectedVideoIds = emptySet()
+            )
+        }
         if (tab == HomeTab.MY_LISTS && _uiState.value.userPlaylists.isEmpty() && _uiState.value.isSignedIn) {
             refreshPlaylists()
         }
@@ -141,6 +161,102 @@ class LaterBoxViewModel(application: Application) : AndroidViewModel(application
     fun clearBanner() {
         _uiState.update { it.copy(statusBanner = null) }
     }
+
+    // ---- Multi-select actions (Select All / Unselect All) ----
+
+    fun enterSelectionMode(initialVideoId: String? = null) {
+        _uiState.update {
+            val ids = if (initialVideoId != null) setOf(initialVideoId) else emptySet()
+            it.copy(isSelectionMode = true, selectedVideoIds = ids)
+        }
+    }
+
+    fun exitSelectionMode() {
+        _uiState.update {
+            it.copy(
+                isSelectionMode = false,
+                selectedVideoIds = emptySet(),
+                isBatchDownloadSheetOpen = false
+            )
+        }
+    }
+
+    fun toggleVideoSelection(videoId: String) {
+        _uiState.update { state ->
+            val updated = if (videoId in state.selectedVideoIds) {
+                state.selectedVideoIds - videoId
+            } else {
+                state.selectedVideoIds + videoId
+            }
+            state.copy(isSelectionMode = true, selectedVideoIds = updated)
+        }
+    }
+
+    fun selectAllVideos(videos: List<VideoItem>) {
+        _uiState.update {
+            it.copy(isSelectionMode = true, selectedVideoIds = videos.map { v -> v.id }.toSet())
+        }
+    }
+
+    fun unselectAllVideos() {
+        _uiState.update {
+            it.copy(selectedVideoIds = emptySet())
+        }
+    }
+
+    fun openBatchDownloadSheet() {
+        if (_uiState.value.selectedVideoIds.isEmpty()) return
+        _uiState.update { it.copy(isBatchDownloadSheetOpen = true) }
+    }
+
+    fun dismissBatchDownloadSheet() {
+        _uiState.update { it.copy(isBatchDownloadSheetOpen = false) }
+    }
+
+    fun downloadSelectedVideos(videos: List<VideoItem>, format: FormatOption) {
+        val selected = videos.filter { it.id in _uiState.value.selectedVideoIds }
+        if (selected.isEmpty()) return
+        selected.forEach { video ->
+            DownloadForegroundService.enqueue(app, video, format)
+        }
+        _uiState.update {
+            it.copy(
+                isBatchDownloadSheetOpen = false,
+                isSelectionMode = false,
+                selectedVideoIds = emptySet(),
+                statusBanner = "Queued ${selected.size} ${if (selected.size == 1) "item" else "items"} (${format.label})"
+            )
+        }
+    }
+
+    fun saveOrRemoveSelectedLocal(videos: List<VideoItem>, removeMode: Boolean) {
+        val selectedIds = _uiState.value.selectedVideoIds
+        if (selectedIds.isEmpty()) return
+        val current = _uiState.value.localSavedVideos
+        val updated = if (removeMode) {
+            current.filterNot { it.id in selectedIds }
+        } else {
+            val existingIds = current.map { it.id }.toSet()
+            val toAdd = videos.filter { it.id in selectedIds && it.id !in existingIds }
+                .map { it.copy(isLocalOnly = true) }
+            toAdd + current
+        }
+        db.saveLocalList(updated)
+        _uiState.update {
+            it.copy(
+                localSavedVideos = updated,
+                isSelectionMode = false,
+                selectedVideoIds = emptySet(),
+                statusBanner = if (removeMode) {
+                    "Removed ${selectedIds.size} from Saved List"
+                } else {
+                    "Saved ${selectedIds.size} to LaterBox List"
+                }
+            )
+        }
+    }
+
+    // ---- Sync & Playlists ----
 
     fun refreshWatchLater() {
         if (!CookieStore.hasCookies(app)) {
@@ -205,7 +321,9 @@ class LaterBoxViewModel(application: Application) : AndroidViewModel(application
                 selectedPlaylist = playlist,
                 selectedPlaylistVideos = cached,
                 isLoadingList = true,
-                listError = null
+                listError = null,
+                isSelectionMode = false,
+                selectedVideoIds = emptySet()
             )
         }
         viewModelScope.launch {
@@ -230,10 +348,18 @@ class LaterBoxViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun closePlaylist() {
-        _uiState.update { it.copy(selectedPlaylist = null, selectedPlaylistVideos = emptyList(), listError = null) }
+        _uiState.update {
+            it.copy(
+                selectedPlaylist = null,
+                selectedPlaylistVideos = emptyList(),
+                listError = null,
+                isSelectionMode = false,
+                selectedVideoIds = emptySet()
+            )
+        }
     }
 
-    fun onSignedInFromWebView() {
+    fun onSignedInFromWebView(silentIfNotReady: Boolean = false) {
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) { CookieStore.exportFromWebView(app) }
             res.onSuccess { count ->
@@ -248,8 +374,10 @@ class LaterBoxViewModel(application: Application) : AndroidViewModel(application
                 refreshWatchLater()
                 refreshPlaylists()
             }.onFailure { err ->
-                _uiState.update {
-                    it.copy(statusBanner = err.message ?: "Finish signing into YouTube first.")
+                if (!silentIfNotReady) {
+                    _uiState.update {
+                        it.copy(statusBanner = err.message ?: "Finish signing into YouTube first.")
+                    }
                 }
             }
         }
@@ -289,6 +417,8 @@ class LaterBoxViewModel(application: Application) : AndroidViewModel(application
                 userPlaylists = emptyList(),
                 selectedPlaylist = null,
                 selectedPlaylistVideos = emptyList(),
+                isSelectionMode = false,
+                selectedVideoIds = emptySet(),
                 statusBanner = "Signed out and cleared all cookies."
             )
         }
@@ -317,7 +447,6 @@ class LaterBoxViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
-        // If the user pastes a playlist URL, open it directly!
         if (url.contains("list=") && !url.contains("watch?v=")) {
             val plId = Uri.parse(url).getQueryParameter("list").orEmpty().ifBlank { "custom" }
             _uiState.update {
@@ -385,15 +514,18 @@ class LaterBoxViewModel(application: Application) : AndroidViewModel(application
         DownloadForegroundService.enqueue(app, video, format)
         dismissDownloadSheet()
         _uiState.update {
-            it.copy(
-                statusBanner = "Downloading ${format.label} in background"
-            )
+            it.copy(statusBanner = "Downloading ${format.label} in background")
         }
     }
+
+    // ---- Native Playback ----
 
     fun playVideoOnline(video: VideoItem) {
         dismissDownloadSheet()
         streamJob?.cancel()
+        val preferredHeight = _uiState.value.settings.defaultQuality.targetHeight.let {
+            if (it <= 0) 720 else it
+        }
         _uiState.update {
             it.copy(
                 route = MainRoute.PLAYER,
@@ -403,16 +535,22 @@ class LaterBoxViewModel(application: Application) : AndroidViewModel(application
                     webpageUrl = video.webpageUrl,
                     videoItem = video
                 ),
-                playerStreamUrl = null,
+                resolvedPlayback = null,
+                selectedStreamIndex = 0,
                 isResolvingStream = true,
                 playerError = null
             )
         }
         streamJob = viewModelScope.launch {
-            val result = YtDlpEngine.resolveStreamUrl(app, video.webpageUrl)
-            result.onSuccess { url ->
+            val result = YtDlpEngine.resolvePlayback(app, video.webpageUrl, preferredHeight)
+            result.onSuccess { playback ->
                 _uiState.update {
-                    it.copy(playerStreamUrl = url, isResolvingStream = false)
+                    it.copy(
+                        resolvedPlayback = playback,
+                        selectedStreamIndex = playback.defaultIndex,
+                        isResolvingStream = false,
+                        playerError = null
+                    )
                 }
             }.onFailure { err ->
                 _uiState.update {
@@ -422,6 +560,25 @@ class LaterBoxViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             }
+        }
+    }
+
+    fun selectPlaybackStream(index: Int) {
+        val playback = _uiState.value.resolvedPlayback ?: return
+        if (index in playback.streams.indices) {
+            _uiState.update { it.copy(selectedStreamIndex = index, playerError = null) }
+        }
+    }
+
+    fun fallbackToNextStream(): Boolean {
+        val playback = _uiState.value.resolvedPlayback ?: return false
+        val current = _uiState.value.selectedStreamIndex
+        val next = (current + 1 until playback.streams.size).firstOrNull()
+        return if (next != null) {
+            _uiState.update { it.copy(selectedStreamIndex = next, playerError = null) }
+            true
+        } else {
+            false
         }
     }
 
@@ -436,7 +593,8 @@ class LaterBoxViewModel(application: Application) : AndroidViewModel(application
                     webpageUrl = task.webpageUrl,
                     localUri = task.savedUri
                 ),
-                playerStreamUrl = task.savedUri,
+                resolvedPlayback = null,
+                selectedStreamIndex = 0,
                 isResolvingStream = false,
                 playerError = null
             )
@@ -449,7 +607,8 @@ class LaterBoxViewModel(application: Application) : AndroidViewModel(application
             it.copy(
                 route = if (it.playerTarget?.localUri != null) MainRoute.DOWNLOADS else MainRoute.HOME,
                 playerTarget = null,
-                playerStreamUrl = null,
+                resolvedPlayback = null,
+                selectedStreamIndex = 0,
                 isResolvingStream = false,
                 playerError = null
             )

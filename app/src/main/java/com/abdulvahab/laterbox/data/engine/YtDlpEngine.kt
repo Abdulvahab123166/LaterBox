@@ -3,7 +3,9 @@ package com.abdulvahab.laterbox.data.engine
 import android.content.Context
 import com.abdulvahab.laterbox.data.local.CookieStore
 import com.abdulvahab.laterbox.data.model.FormatOption
+import com.abdulvahab.laterbox.data.model.PlayableStream
 import com.abdulvahab.laterbox.data.model.PlaylistSummary
+import com.abdulvahab.laterbox.data.model.ResolvedPlayback
 import com.abdulvahab.laterbox.data.model.VideoItem
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -155,53 +157,264 @@ object YtDlpEngine {
     }
 
     /**
-     * Resolves a single direct playable URL for ad-free in-app ExoPlayer playback.
-     * Uses progressive MP4/HLS fallbacks to guarantee instant playback without PO token errors.
+     * Resolves multi-quality playable streams (adaptive H.264/VP9 + AAC/M4A pairs,
+     * progressive MP4, and HLS manifests) together with exact HTTP headers so native
+     * ExoPlayer never hits 403 Forbidden or gets stuck on 360p.
      */
-    suspend fun resolveStreamUrl(context: Context, videoUrl: String): Result<String> =
-        withContext(Dispatchers.IO) {
-            ensureInitialized(context).getOrElse { return@withContext Result.failure(it) }
-            val strategies = listOf(
-                listOf("-f", "best[ext=mp4][vcodec^=avc1]/best[ext=mp4]/22/18/best"),
-                listOf(
-                    "--extractor-args", "youtube:player_client=android,web",
-                    "-f", "best[ext=mp4]/22/18/best"
-                ),
-                listOf(
-                    "--extractor-args", "youtube:player_client=ios",
-                    "-f", "best[ext=mp4]/best"
-                )
-            )
+    suspend fun resolvePlayback(
+        context: Context,
+        videoUrl: String,
+        preferredHeight: Int = 720
+    ): Result<ResolvedPlayback> = withContext(Dispatchers.IO) {
+        ensureInitialized(context).getOrElse { return@withContext Result.failure(it) }
 
-            var lastError: Throwable? = null
-            for (args in strategies) {
-                val result = runCatching {
-                    val request = YoutubeDLRequest(videoUrl).apply {
-                        addOption("-g")
-                        addOption("--no-playlist")
-                        addOption("--no-warnings")
-                        var i = 0
-                        while (i < args.size) {
-                            if (i + 1 < args.size) {
-                                addOption(args[i], args[i + 1])
-                                i += 2
-                            } else {
-                                addOption(args[i])
-                                i++
-                            }
-                        }
+        data class Strategy(val useCookies: Boolean, val extraArgs: List<Pair<String, String?>>)
+
+        val hasCookies = CookieStore.hasCookies(context)
+        val strategies = buildList {
+            // 1) Primary: cookie-aware default client (supports private/age-gated Watch Later videos)
+            if (hasCookies) {
+                add(Strategy(useCookies = true, extraArgs = emptyList()))
+            }
+            // 2) Fast public client fallbacks (avoiding cookie-rejected clients when cookies aren't needed)
+            add(Strategy(useCookies = false, extraArgs = listOf("--extractor-args" to "youtube:player_client=android,web")))
+            add(Strategy(useCookies = false, extraArgs = listOf("--extractor-args" to "youtube:player_client=ios")))
+            add(Strategy(useCookies = hasCookies, extraArgs = listOf("--extractor-args" to "youtube:player_client=tv,mweb")))
+        }
+
+        var lastError: Throwable? = null
+        for (strategy in strategies) {
+            val attempt = runCatching {
+                val request = YoutubeDLRequest(videoUrl).apply {
+                    addOption("--dump-single-json")
+                    addOption("--no-playlist")
+                    addOption("--no-warnings")
+                    strategy.extraArgs.forEach { (k, v) ->
+                        if (v != null) addOption(k, v) else addOption(k)
+                    }
+                    if (strategy.useCookies) {
                         addCookiesIfPresent(context, this)
                     }
-                    val out = YoutubeDL.getInstance().execute(request, null, null).out
-                    val url = out.lines().firstOrNull { it.trim().startsWith("http") }?.trim()
-                        ?: error("No playable stream URL returned")
-                    url
                 }
-                if (result.isSuccess) return@withContext result
-                lastError = result.exceptionOrNull()
+                val raw = YoutubeDL.getInstance().execute(request, null, null).out.trim()
+                if (raw.isBlank()) error("Empty response from yt-dlp")
+                val root = JSONObject(raw)
+                val playback = parsePlayableStreams(root, preferredHeight)
+                if (playback.streams.isEmpty()) error("No playable streams available")
+                playback
             }
-            Result.failure(lastError ?: IllegalStateException("Could not resolve playable stream"))
+            if (attempt.isSuccess) return@withContext attempt
+            lastError = attempt.exceptionOrNull()
         }
+
+        Result.failure(lastError ?: IllegalStateException("Could not resolve playable stream"))
+    }
+
+    internal fun parsePlayableStreams(root: JSONObject, preferredHeight: Int = 720): ResolvedPlayback {
+        val title = root.optString("title").ifBlank { "Untitled Video" }
+        val channel = root.optString("channel")
+            .ifBlank { root.optString("uploader") }
+            .ifBlank { root.optString("creator") }
+        val duration = root.optLong("duration", 0L)
+
+        val rootHeaders = extractHeaders(root.optJSONObject("http_headers"))
+        val formats = root.optJSONArray("formats") ?: JSONArray()
+
+        data class RawPlayable(
+            val id: String,
+            val url: String,
+            val ext: String,
+            val protocol: String,
+            val vcodec: String,
+            val acodec: String,
+            val height: Int,
+            val fps: Int,
+            val tbr: Double,
+            val abr: Double,
+            val headers: Map<String, String>
+        )
+
+        val parsed = buildList(formats.length()) {
+            for (i in 0 until formats.length()) {
+                val f = formats.optJSONObject(i) ?: continue
+                val url = f.optString("url").trim()
+                if (!url.startsWith("http")) continue
+                val protocol = f.optString("protocol").lowercase()
+                val fmtHeaders = rootHeaders + extractHeaders(f.optJSONObject("http_headers"))
+                add(
+                    RawPlayable(
+                        id = f.optString("format_id"),
+                        url = url,
+                        ext = f.optString("ext").lowercase(),
+                        protocol = protocol,
+                        vcodec = f.optString("vcodec", "none").lowercase(),
+                        acodec = f.optString("acodec", "none").lowercase(),
+                        height = f.optInt("height", 0),
+                        fps = f.optInt("fps", 0),
+                        tbr = f.optDouble("tbr", 0.0),
+                        abr = f.optDouble("abr", 0.0),
+                        headers = fmtHeaders
+                    )
+                )
+            }
+        }
+
+        val streams = mutableListOf<PlayableStream>()
+
+        // Best M4A/AAC audio stream for crisp MergingMediaSource playback (highest hardware compatibility)
+        val bestAudio = parsed
+            .filter {
+                it.vcodec == "none" &&
+                    it.acodec != "none" &&
+                    !it.protocol.contains("m3u8") &&
+                    (it.ext == "m4a" || it.acodec.startsWith("mp4a"))
+            }
+            .maxByOrNull { it.abr }
+            ?: parsed
+                .filter { it.vcodec == "none" && it.acodec != "none" && !it.protocol.contains("m3u8") }
+                .maxByOrNull { it.abr }
+
+        // Adaptive video+audio pairs (360p -> 1080p/1440p) for true native HD streaming
+        val targetHeights = listOf(1440, 1080, 720, 480, 360, 240)
+        for (h in targetHeights) {
+            // Prefer progressive MP4 at <= 720p only if it's high quality, otherwise prefer H.264 split + AAC
+            val progressive = parsed
+                .filter {
+                    it.height == h &&
+                        it.vcodec != "none" &&
+                        it.acodec != "none" &&
+                        !it.protocol.contains("m3u8") &&
+                        it.ext == "mp4"
+                }
+                .maxByOrNull { it.tbr }
+
+            val splitH264 = parsed
+                .filter {
+                    it.height == h &&
+                        it.vcodec.startsWith("avc1") &&
+                        it.acodec == "none" &&
+                        !it.protocol.contains("m3u8") &&
+                        it.ext == "mp4"
+                }
+                .maxWithOrNull(compareBy<RawPlayable> { it.fps }.thenBy { it.tbr })
+
+            if (splitH264 != null && bestAudio != null) {
+                val mergedHeaders = bestAudio.headers + splitH264.headers
+                streams.add(
+                    PlayableStream(
+                        id = "hd_$h",
+                        label = qualityTitle(h, splitH264.fps),
+                        height = h,
+                        videoUrl = splitH264.url,
+                        audioUrl = bestAudio.url,
+                        isHls = false,
+                        headers = mergedHeaders,
+                        approxBitrateKbps = splitH264.tbr.toInt()
+                    )
+                )
+            } else if (progressive != null) {
+                streams.add(
+                    PlayableStream(
+                        id = "prog_$h",
+                        label = qualityTitle(h, progressive.fps),
+                        height = h,
+                        videoUrl = progressive.url,
+                        audioUrl = null,
+                        isHls = false,
+                        headers = progressive.headers,
+                        approxBitrateKbps = progressive.tbr.toInt()
+                    )
+                )
+            }
+        }
+
+        // Also keep any progressive MP4 (like format 18 / 360p) as a super-reliable fallback if not already added
+        parsed
+            .filter { it.vcodec != "none" && it.acodec != "none" && !it.protocol.contains("m3u8") && it.ext == "mp4" }
+            .maxByOrNull { it.height }
+            ?.let { prog ->
+                if (streams.none { it.videoUrl == prog.url }) {
+                    val label = if (prog.height > 0) "${prog.height}p (Fast)" else "Fast MP4"
+                    streams.add(
+                        PlayableStream(
+                            id = "fallback_prog_${prog.id}",
+                            label = label,
+                            height = prog.height,
+                            videoUrl = prog.url,
+                            audioUrl = null,
+                            isHls = false,
+                            headers = prog.headers,
+                            approxBitrateKbps = prog.tbr.toInt()
+                        )
+                    )
+                }
+            }
+
+        // HLS manifest fallback (e.g., livestreams or iOS client responses)
+        val hlsManifest = parsed
+            .filter { it.protocol.contains("m3u8") && it.vcodec != "none" }
+            .maxByOrNull { it.height }
+        if (hlsManifest != null && streams.isEmpty()) {
+            streams.add(
+                PlayableStream(
+                    id = "hls_auto",
+                    label = if (hlsManifest.height > 0) "Auto (${hlsManifest.height}p)" else "Auto HLS",
+                    height = hlsManifest.height,
+                    videoUrl = hlsManifest.url,
+                    audioUrl = null,
+                    isHls = true,
+                    headers = hlsManifest.headers
+                )
+            )
+        } else if (streams.isEmpty()) {
+            val rootUrl = root.optString("url").trim()
+            if (rootUrl.startsWith("http")) {
+                streams.add(
+                    PlayableStream(
+                        id = "direct",
+                        label = "Auto",
+                        height = root.optInt("height", 0),
+                        videoUrl = rootUrl,
+                        audioUrl = null,
+                        isHls = rootUrl.contains(".m3u8"),
+                        headers = rootHeaders
+                    )
+                )
+            }
+        }
+
+        // Pick closest stream <= preferredHeight, otherwise lowest available
+        val sorted = streams.distinctBy { it.videoUrl + "|" + (it.audioUrl ?: "") }
+        val defaultIdx = sorted
+            .withIndex()
+            .filter { it.value.height in 1..preferredHeight }
+            .maxByOrNull { it.value.height }?.index
+            ?: sorted.indexOfFirst { it.height == 720 }.takeIf { it >= 0 }
+            ?: sorted.indexOfFirst { it.height == 480 }.takeIf { it >= 0 }
+            ?: 0
+
+        return ResolvedPlayback(
+            title = title,
+            channel = channel,
+            durationSeconds = duration,
+            streams = sorted,
+            defaultIndex = defaultIdx
+        )
+    }
+
+    private fun extractHeaders(obj: JSONObject?): Map<String, String> {
+        if (obj == null) return emptyMap()
+        val map = linkedMapOf<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = obj.optString(k)
+            if (k.isNotBlank() && v.isNotBlank()) {
+                map[k] = v
+            }
+        }
+        return map
+    }
 
     /**
      * Executes a single yt-dlp download command into [outputTemplate].

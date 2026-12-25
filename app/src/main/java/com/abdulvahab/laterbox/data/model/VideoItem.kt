@@ -44,6 +44,25 @@ data class FormatOption(
         get() = if (approxSizeBytes > 0L) formatFileSize(approxSizeBytes) else ""
 }
 
+data class PlayableStream(
+    val id: String,
+    val label: String,
+    val height: Int,
+    val videoUrl: String,
+    val audioUrl: String? = null,
+    val isHls: Boolean = false,
+    val headers: Map<String, String> = emptyMap(),
+    val approxBitrateKbps: Int = 0
+)
+
+data class ResolvedPlayback(
+    val title: String,
+    val channel: String,
+    val durationSeconds: Long,
+    val streams: List<PlayableStream>,
+    val defaultIndex: Int = 0
+)
+
 enum class DownloadStatus {
     QUEUED,
     PREPARING,

@@ -88,4 +88,68 @@ class LaterBoxCoreTest {
         assertEquals("Coding Talks", playlists[0].title)
         assertEquals(14, playlists[0].itemCount)
     }
+
+    @Test
+    fun parsePlayableStreams_pairsAdaptiveHdTracksAndPreservesHeaders() {
+        val json = org.json.JSONObject(
+            """
+            {
+              "title": "Demo Video",
+              "channel": "Demo Channel",
+              "duration": 210,
+              "http_headers": {"User-Agent": "LaterBoxUA/1.0"},
+              "formats": [
+                {
+                  "format_id": "140",
+                  "url": "https://example.com/audio.m4a",
+                  "ext": "m4a",
+                  "protocol": "https",
+                  "vcodec": "none",
+                  "acodec": "mp4a.40.2",
+                  "abr": 128
+                },
+                {
+                  "format_id": "137",
+                  "url": "https://example.com/video1080.mp4",
+                  "ext": "mp4",
+                  "protocol": "https",
+                  "vcodec": "avc1.640028",
+                  "acodec": "none",
+                  "height": 1080,
+                  "fps": 30,
+                  "tbr": 2500
+                },
+                {
+                  "format_id": "136",
+                  "url": "https://example.com/video720.mp4",
+                  "ext": "mp4",
+                  "protocol": "https",
+                  "vcodec": "avc1.4d401f",
+                  "acodec": "none",
+                  "height": 720,
+                  "fps": 30,
+                  "tbr": 1200
+                },
+                {
+                  "format_id": "18",
+                  "url": "https://example.com/prog360.mp4",
+                  "ext": "mp4",
+                  "protocol": "https",
+                  "vcodec": "avc1.42001e",
+                  "acodec": "mp4a.40.2",
+                  "height": 360,
+                  "tbr": 500
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        val playback = YtDlpEngine.parsePlayableStreams(json, preferredHeight = 720)
+        assertEquals("Demo Video", playback.title)
+        assertTrue(playback.streams.size >= 3)
+        val defaultStream = playback.streams[playback.defaultIndex]
+        assertEquals(720, defaultStream.height)
+        assertEquals("https://example.com/audio.m4a", defaultStream.audioUrl)
+        assertEquals("LaterBoxUA/1.0", defaultStream.headers["User-Agent"])
+    }
 }

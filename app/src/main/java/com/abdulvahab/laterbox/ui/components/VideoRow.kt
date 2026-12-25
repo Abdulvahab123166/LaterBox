@@ -1,7 +1,9 @@
 package com.abdulvahab.laterbox.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,7 +43,11 @@ import com.abdulvahab.laterbox.data.model.VideoItem
 fun VideoRow(
     video: VideoItem,
     isSavedLocally: Boolean,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
     onWatch: () -> Unit,
+    onLongPress: () -> Unit = {},
+    onToggleSelect: () -> Unit = {},
     onDownload: () -> Unit,
     onToggleSaveLocal: () -> Unit,
     onOpenExternal: () -> Unit,
@@ -50,18 +56,58 @@ fun VideoRow(
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
+    val rowBg = if (isSelectionMode && isSelected) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+    } else {
+        Color.Transparent
+    }
+
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(onClick = onWatch)
+            .background(rowBg)
+            .combinedClickable(
+                onClick = { if (isSelectionMode) onToggleSelect() else onWatch() },
+                onLongClick = onLongPress
+            )
             .padding(horizontal = 16.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        // Native circular checkbox when in multi-select mode
+        if (isSelectionMode) {
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isSelected) MaterialTheme.colorScheme.primary
+                        else Color.Transparent
+                    )
+                    .border(
+                        width = 1.8.dp,
+                        color = if (isSelected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isSelected) {
+                    Icon(
+                        imageVector = LaterBoxIcons.Check,
+                        contentDescription = "Selected",
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+        }
+
         // 16:9 clean thumbnail with duration pill
         Box(
             modifier = Modifier
-                .width(126.dp)
-                .height(71.dp)
+                .width(122.dp)
+                .height(69.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant)
         ) {
@@ -116,63 +162,72 @@ fun VideoRow(
             }
         }
 
-        Spacer(Modifier.width(4.dp))
+        if (!isSelectionMode) {
+            Spacer(Modifier.width(4.dp))
 
-        // Quick Download circular pill
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .clickable(onClick = onDownload),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = LaterBoxIcons.Download,
-                contentDescription = "Download",
-                tint = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.size(18.dp)
-            )
-        }
-
-        Box {
-            IconButton(
-                onClick = { menuExpanded = true },
-                modifier = Modifier.size(32.dp)
+            // Quick Download circular pill
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .clickable(onClick = onDownload),
+                contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = LaterBoxIcons.More,
-                    contentDescription = "More options",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    imageVector = LaterBoxIcons.Download,
+                    contentDescription = "Download",
+                    tint = MaterialTheme.colorScheme.onBackground,
                     modifier = Modifier.size(18.dp)
                 )
             }
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false },
-                containerColor = MaterialTheme.colorScheme.surface
-            ) {
-                DropdownMenuItem(
-                    text = { Text(if (isSavedLocally) "Remove from Saved List" else "Save to LaterBox List") },
-                    onClick = {
-                        menuExpanded = false
-                        onToggleSaveLocal()
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text("Share link") },
-                    onClick = {
-                        menuExpanded = false
-                        onShare()
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text("Open in YouTube / Browser") },
-                    onClick = {
-                        menuExpanded = false
-                        onOpenExternal()
-                    }
-                )
+
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = LaterBoxIcons.More,
+                        contentDescription = "More options",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    containerColor = MaterialTheme.colorScheme.surface
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Select multiple") },
+                        onClick = {
+                            menuExpanded = false
+                            onLongPress()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (isSavedLocally) "Remove from Saved List" else "Save to LaterBox List") },
+                        onClick = {
+                            menuExpanded = false
+                            onToggleSaveLocal()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Share link") },
+                        onClick = {
+                            menuExpanded = false
+                            onShare()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Open in YouTube / Browser") },
+                        onClick = {
+                            menuExpanded = false
+                            onOpenExternal()
+                        }
+                    )
+                }
             }
         }
     }

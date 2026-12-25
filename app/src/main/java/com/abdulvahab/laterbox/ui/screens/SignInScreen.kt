@@ -41,11 +41,12 @@ private const val YOUTUBE_LOGIN_URL =
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun SignInScreen(
-    onCaptureCookies: () -> Unit,
+    onCaptureCookies: (silentIfNotReady: Boolean) -> Unit,
     onClose: () -> Unit
 ) {
     var isLoading by remember { mutableStateOf(true) }
     var currentUrl by remember { mutableStateOf("") }
+    var autoTriggered by remember { mutableStateOf(false) }
     val onYouTube = currentUrl.contains("youtube.com") && !currentUrl.contains("accounts.google.com")
 
     BackHandler(onBack = onClose)
@@ -70,17 +71,18 @@ fun SignInScreen(
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Sign in to YouTube",
+                    text = "Connect Gmail",
                     style = MaterialTheme.typography.titleMedium
                 )
                 Text(
-                    text = "Cookies stay strictly on your device",
+                    text = if (onYouTube) "Signed in — syncing Watch Later…"
+                    else "Auto-closes once you sign in",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             Button(
-                onClick = onCaptureCookies,
+                onClick = { onCaptureCookies(false) },
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (onYouTube) MaterialTheme.colorScheme.primary
@@ -133,8 +135,20 @@ fun SignInScreen(
 
                         override fun onPageFinished(view: WebView?, url: String?) {
                             isLoading = false
-                            currentUrl = url.orEmpty()
+                            val finished = url.orEmpty()
+                            currentUrl = finished
                             CookieManager.getInstance().flush()
+                            // Automatically capture session and close the WebView as soon as Google redirects back to YouTube
+                            if (!autoTriggered &&
+                                finished.contains("youtube.com") &&
+                                !finished.contains("accounts.google.com")
+                            ) {
+                                val raw = CookieManager.getInstance().getCookie("https://www.youtube.com").orEmpty()
+                                if (raw.contains("SAPISID=") || raw.contains("SID=")) {
+                                    autoTriggered = true
+                                    onCaptureCookies(true)
+                                }
+                            }
                         }
                     }
                     loadUrl(YOUTUBE_LOGIN_URL)
