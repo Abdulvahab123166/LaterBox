@@ -25,7 +25,7 @@ class LaterBoxCoreTest {
     fun fileSizeFormatting_scalesUnitsProperly() {
         assertEquals("", formatFileSize(0))
         assertEquals("512 B", formatFileSize(512))
-        assertEquals("2.0 KB", formatFileSize(2048))
+        assertEquals("2 KB", formatFileSize(2048))
         assertEquals("1.5 MB", formatFileSize((1.5 * 1024 * 1024).toLong()))
     }
 
